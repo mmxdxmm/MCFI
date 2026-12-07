@@ -1,6 +1,6 @@
 id=mcfi
 name=MCFI 补帧模块
-version=v2.5.23
-versionCode=273
+version=v2.5.25
+versionCode=275
 author=MCFI Team
-description=v2.5.23：调试日志开关全链路即时生效（Vulkan 载荷热更新同步、守护进程保存即生效、启动横幅受控），错误日志始终保留；插帧间隔游戏/视频独立控制。
+description=v2.5.25：性能优化与一致性修复——① ME 着色器把当前帧采样点预取成数组（pp 只由块位置决定、与候选矢量无关，原实现每个候选都重采同一批 16 点：Vulkan me1 refine 档 560→16 次、me0 家族 144→16 次、GLES ME1 384→16 次）；② uniform location 在 program 创建时一次性缓存进结构体，每帧热路径 glGetUniformLocation 归零（32 处）；③ 合成着色器静止保护判断前移到 MV 采样之前；④ ME2 中值滤波改 dot 平方比较，省 40 次 sqrt；⑤ GMV 直方图只清 binW²+1 个 int（-80.8%~-98.3%），并把 total 移到结构体首位，修掉跨帧累加导致 GMV 相机运动补偿永久失效的 bug；⑥ 低置信统计改 3 槽环形 fence 异步读回，消除每帧同步 glMapBufferRange 阻塞 worker 线程；⑦ Vulkan 与 GLES 的置信度回退系数统一为 3.0（原先 2.0/3.0 分歧）；⑧ me0_f16/me1_f16 改无分支写法。

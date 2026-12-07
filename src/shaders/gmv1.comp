@@ -1,7 +1,8 @@
 #version 450
 // GMV 统计 pass1：直方图归约找峰值，写 1×1 GMV 图像。
 layout(local_size_x = 8, local_size_y = 8) in;
-layout(set = 0, binding = 0, std430) buffer Hist { int bins[1024]; int total; } hist;
+// 布局与 gmv0 对称（total 在偏移 0）：见 gmv0.comp 注释
+layout(set = 0, binding = 0, std430) buffer Hist { int total; int bins[1024]; } hist;
 layout(set = 0, binding = 1, rgba32f) uniform writeonly image2D uOut;
 layout(push_constant) uniform PC { ivec4 uP0; } pc;   // (binW, R, 0, 0)
 void main() {

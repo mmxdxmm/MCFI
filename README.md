@@ -1,4 +1,4 @@
-# MCFI 补帧模块 v2.5.23（运动补偿插帧 · Zygisk · arm64-v8a）
+# MCFI 补帧模块 v2.5.25（运动补偿插帧 · Zygisk · arm64-v8a）
 
 基于 Zygisk 的**运动补偿插帧（MCI）**模块，**同时支持 OpenGL ES 3.2+ 与 Vulkan 1.1+ 渲染的游戏与视频**。
 在相邻两个真实帧之间用 GPU 做块匹配运动估计，按运动矢量合成中间帧并插入呈现，画面连贯流畅、拖影显著低于普通混合。
@@ -9,6 +9,24 @@
   compute 运动估计 + 图形管线合成在异步 worker 线程执行，拷贝后严格 barrier 回 `PRESENT_SRC_KHR`。
 
 ## 零、更新历史
+
+**v2.5.25**
+
+- **性能**：ME 着色器当前帧采样预取成数组。`pp` 只由块位置决定、与候选矢量无关，原实现每个候选
+  循环都把同一批 16 个点重采一遍；改为进入候选循环前一次性预取 `curS[16]`。Vulkan `me1` 家族
+  refine 档每块 uCur 采样 560 → 16 次、`me0` 家族 144 → 16 次、GLES `CS_ME1_SRC` 384 → 16 次；
+  `me1_sub.comp` 本就每 lane 预取，未改。顺带把 `block` 改为常量 8（调用侧恒传 8）。
+- **性能**：`glGetUniformLocation` 全部移出每帧路径，在 program 链接后一次性查询进 7 个 `*Loc`
+  结构体，热路径调用数归零（此前 32 处）。
+- **性能**：合成着色器静止/近静止保护判断前移到 MV 采样之前；ME2 中值滤波改 `dot(v,v)` 平方比较，
+  省 40 次 sqrt；GMV 直方图清零收窄到 `binW²+1` 个 int（-80.8%~-98.3%）。
+- **修复**：GMV 直方图 SSBO 的 `total` 字段移到 `bins` 之前（std430 下偏移 0），修掉「只清
+  `binW²` 个 int 漏清 `total` → 跨帧累加 → GMV 永久判成无、相机运动补偿彻底失效」的 bug。
+- **性能**：低置信统计由每帧同步 `glMapBufferRange` 回读改为 3 槽环形 + `glFenceSync` 异步读回，
+  消除 worker 线程每帧阻塞；整帧降级判定（`lowRatio > 0.40`）为慢变统计量，容忍 2 帧延迟。
+- **修复**：Vulkan `mci.frag` 与 GLES `FS_INTERP_SRC` 的置信度回退系数统一为 3.0（原先 2.0 / 3.0）。
+- **重构**：`me0_f16.comp` / `me1_f16.comp` 改无分支写法（`step`/`min`/`mix`），与
+  `me0_l2_f16.comp` 一致。
 
 **v2.5.23**
 
@@ -72,7 +90,7 @@ subgroup 能力判定：Vulkan 查 core `VkPhysicalDeviceSubgroupProperties.supp
 
 1. 确认 Magisk 已启用 **Zygisk**（Magisk App → 设置 → Zygisk 开关），设备为 arm64-v8a；
    KernelSU / APatch 环境请配合 **Zygisk Next** 使用（本模块只使用标准 Zygisk API 与 root companion，可兼容）。
-2. 刷入 `MCFI-补帧模块-v2.5.23-arm64.zip`，重启。
+2. 刷入 `MCFI-补帧模块-v2.5.25-arm64.zip`，重启。
 
 ## 三、控制面板
 
@@ -196,7 +214,7 @@ Magisk 中移除模块并重启（`uninstall.sh` 会清理 `/data/local/tmp` 下
 NDK=/path/to/android-ndk-r27d ./build.sh
 ```
 
-产物：`/tmp/mcfi-out/MCFI-补帧模块-v2.5.23-arm64.zip`（zip 名随 `module.prop` 版本号自动变化）。
+产物：`/tmp/mcfi-out/MCFI-补帧模块-v2.5.25-arm64.zip`（zip 名随 `module.prop` 版本号自动变化）。
 
 修改 Vulkan shader 后重编 SPV（需要 glslangValidator）：
 

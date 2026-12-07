@@ -11,6 +11,14 @@
 #include <syslog.h>
 #endif
 
+// NDK r29 的 android/log.h:174 新增了 static inline __android_log_id_is_valid()，
+// 若在函数体内 include，clang 会报 "function definition is not allowed here"。
+// 提到文件顶部（与 Adreno 分支的 logging.cc 一致）。
+#if defined(ANDROID) && !defined(ANDROID_LOG_STDOUT)
+#define ANDROID_LOG_TAG "Dobby"
+#include <android/log.h>
+#endif
+
 static int _syslog_enabled = 0;
 void switch_to_syslog(void) {
   _syslog_enabled = 1;
@@ -74,8 +82,6 @@ int custom_log(const char *fmt, ...) {
 
   if (!_syslog_enabled && !_file_log_enabled) {
 #if defined(ANDROID) && !defined(ANDROID_LOG_STDOUT)
-#define ANDROID_LOG_TAG "Dobby"
-#include <android/log.h>
     __android_log_vprint(ANDROID_LOG_INFO, ANDROID_LOG_TAG, fmt, args);
 #else
     vprintf(fmt, args);

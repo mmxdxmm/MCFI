@@ -1,6 +1,6 @@
 id=mcfi
 name=MCFI 补帧模块
-version=v2.5.26
-versionCode=276
+version=v2.5.27
+versionCode=277
 author=MCFI Team
-description=v2.5.26：修复「面板改了视频算法却不生效」——① Vulkan 路径此前只读 interp_mode，完全忽略 video_interp_mode，视频后端下改「视频算法」无效；现按后端分流（新增 vk_interp_mode()，影响算法选择/ME 触发/合成 push constant 三处）；② /api/config 保存改为增量合并（只覆盖请求里出现的键），旧版或缺字段的客户端不再把未提交的项静默重置为默认值；③ 面板不再把 panel_port 写死 4400，改为回填读到的值（端口顺延时保存一次就被重置）；④ GLES 同步路径补低置信降级统计与 meOk=0 强制降级日志，配置热更新日志增加视频算法/vk_mci 与 enabled=0 提示，「设了 MCI 却跑混合」现在看得见。
+description=v2.5.27：修复「日志显示 enabled=0 / 视频算法=普通混合」的真凶——companion 通道上 CFG 请求与 EVT 日志应答共用同一个 @EOF@ 分帧且无序号，日志上报超时后残留的 ack（"OK"）会被下一次 CFG 当成配置文本，parse 出来全是默认值（enabled=0、video_interp_mode=1），不仅日志显示错，还把实时配置刷成默认值、当场关掉插帧。现改为 CFG/EVT/PING 各用独立终止符（@CFGEOF@/@EVTEOF@/@PINGEOF@），EVT ack 读到本帧终止符为止且不再多读，CFG 侧再校验必须含 enabled= 才接受，否则丢弃并保留原配置；entry 侧同样校验。含 v2.5.26 的全部修复（Vulkan 按后端分流算法、配置增量合并、面板端口回填、降级可观测）。

@@ -114,9 +114,17 @@ static void mcfi_send_raw(const std::string &msg) {
     if (poll(&p, 1, 5) <= 0) return;
     ssize_t w = write(g_companion_fd, out.data(), out.size());
     if (w <= 0) return;
-    char ack[64];
-    p.fd = g_companion_fd; p.events = POLLIN; p.revents = 0;
-    if (poll(&p, 1, 1) > 0) read(g_companion_fd, ack, sizeof(ack));
+    // 读走 daemon 的 ack（@EVTEOF@ 结尾），只读本帧的，绝不多读——
+    // 多读会把下一次 CFG 的应答吃掉，反之残留的 ack 会被下一次 CFG 当成配置。
+    char ack[256];
+    std::string got;
+    for (int i = 0; i < 4 && got.find("@EVTEOF@") == std::string::npos; i++) {
+        p.fd = g_companion_fd; p.events = POLLIN; p.revents = 0;
+        if (poll(&p, 1, 5) <= 0) break;
+        ssize_t n = read(g_companion_fd, ack, sizeof(ack));
+        if (n <= 0) break;
+        got.append(ack, (size_t)n);
+    }
 }
 
 static void mcfi_send_event(const char *fmt, ...) {
@@ -155,9 +163,19 @@ static std::string mcfi_request_config(int fd) {
         ssize_t n = read(fd, buf, sizeof(buf));
         if (n <= 0) break;
         acc.append(buf, (size_t)n);
-        if (acc.find("@EOF@") != std::string::npos) {
-            size_t e = acc.find("@EOF@");
-            return acc.substr(0, e);
+        size_t e = acc.find("@CFGEOF@");
+        if (e != std::string::npos) {
+            std::string text = acc.substr(0, e);
+            // 只认真正的配置文本：必须含 enabled= 键。
+            // 早先 CFG 与 EVT 共用 @EOF@ 分帧且无序号，残留的 EVT ack（"OK"）会被当成配置，
+            // parse 出来全是默认值（enabled=0 / video_interp_mode=1），既让日志显示
+            // 「enabled=0 视频算法=普通混合」，又把实时配置刷成默认值、把插帧关掉。
+            if (text.find("enabled=") == std::string::npos) {
+                LOGI("配置热更新: 收到非配置应答(%zu 字节, 前 24 字节=%.24s)，已丢弃，保留原配置",
+                     text.size(), text.c_str());
+                return "";
+            }
+            return text;
         }
     }
     return "";

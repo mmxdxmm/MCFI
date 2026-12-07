@@ -70,7 +70,7 @@ static bool write_all(int fd, const void *buf, size_t len) {
     return true;
 }
 
-// 通过 companion fd 请求配置，@EOF@ 结尾
+// 通过 companion fd 请求配置，@CFGEOF@ 结尾（与 EVT 的 @EVTEOF@ 区分，避免错拿应答）
 static bool request_config_via_fd(int fd, std::string &out, int timeout_ms) {
     if (fd < 0) return false;
     pollfd p{fd, POLLOUT, 0};
@@ -83,10 +83,11 @@ static bool request_config_via_fd(int fd, std::string &out, int timeout_ms) {
         ssize_t n = read(fd, buf, sizeof(buf));
         if (n <= 0) break;
         out.append(buf, (size_t)n);
-        size_t e = out.find("@EOF@");
+        size_t e = out.find("@CFGEOF@");
         if (e != std::string::npos) {
             out = out.substr(0, e);
-            return true;
+            // 必须含 enabled= 才算配置；否则宁可走本地兜底也不要拿默认值
+            return out.find("enabled=") != std::string::npos;
         }
     }
     return false;
@@ -111,7 +112,7 @@ static void companion_entry(int client_fd) {
             std::string cfg = read_file(MCFI_CONFIG);
             if (cfg.empty()) cfg = read_file(MCFI_CONFIG_MIRROR);
             if (cfg.empty()) cfg = McfiConfig().dump();
-            cfg += "@EOF@";
+            cfg += "@CFGEOF@";
             if (!write_all(client_fd, cfg.data(), cfg.size())) break;
         }
         close(client_fd);

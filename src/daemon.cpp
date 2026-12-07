@@ -176,7 +176,7 @@ static void close_conn(Conn &c) {
 }
 
 // ---------------- Unix socket 协议（供 companion 中继） ----------------
-// 客户端按行发送命令: CFG -> 返回配置文本 + @EOF@
+// 客户端按行发送命令: CFG -> 返回配置文本 + @CFGEOF@（EVT/PING 各用独立终止符，防错拿应答）
 
 static void handle_ctrl_data(Conn &c) {
     size_t pos;
@@ -187,17 +187,19 @@ static void handle_ctrl_data(Conn &c) {
         std::string resp;
         if (line == "CFG" || line.empty()) {
             load_config();
-            resp = g_config_text + "@EOF@";
+            // 独立的终止符：CFG 与 EVT 的应答必须能被对端区分开，
+            // 否则残留的 EVT ack 会让 CFG 请求读到 "OK" 这种不含任何键的文本。
+            resp = g_config_text + "@CFGEOF@";
         } else if (line == "PING") {
-            resp = "PONG@EOF@";
+            resp = "PONG@PINGEOF@";
         } else if (line.rfind("EVT ", 0) == 0) {
             // 应用上报生效事件：EVT <文本>
             std::string ev = line.substr(4);
             while (!ev.empty() && (ev.back() == '\r' || ev.back() == ' ')) ev.pop_back();
             append_applog(ev);
-            resp = "OK@EOF@";
+            resp = "OK@EVTEOF@";
         } else {
-            resp = "ERR@EOF@";
+            resp = "ERR@ERREOF@";
         }
         if (!send_all(c.fd, resp.data(), resp.size())) { close_conn(c); return; }
     }

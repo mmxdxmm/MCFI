@@ -1,4 +1,4 @@
-# MCFI 补帧模块 v2.6.6（运动补偿插帧 · Zygisk · arm64-v8a）
+# MCFI 补帧模块 v2.6.17（运动补偿插帧 · Zygisk · arm64-v8a）
 
 基于 Zygisk 的**运动补偿插帧（MCI）**模块，**同时支持 OpenGL ES 3.2+ 与 Vulkan 1.1+ 渲染的游戏与视频**。
 在相邻两个真实帧之间用 GPU 做块匹配运动估计，按运动矢量合成中间帧并插入呈现，画面连贯流畅、拖影显著低于普通混合。
@@ -14,7 +14,7 @@
 
 1. 确认 Magisk 已启用 **Zygisk**（Magisk App → 设置 → Zygisk 开关），设备为 arm64-v8a；
    KernelSU / APatch 环境请配合 **Zygisk Next** 使用（本模块只使用标准 Zygisk API 与 root companion，可兼容）。
-2. 刷入 `MCFI-补帧模块-v2.6.6-arm64.zip`，重启。
+2. 刷入 `MCFI-补帧模块-v2.6.17-arm64.zip`，重启。
 
 ## 二、控制面板
 
@@ -145,6 +145,31 @@ Vulkan/GLES 着色器修改后需用 glslangValidator 16.x 重新生成 `*_spv.h
 
 ## 十、版本历史
 
+- **v2.6.17**：性能优化与一致性修复。
+  1. **ME 着色器当前帧采样预取**：`pp` 只由块位置决定、与候选矢量无关，原实现每个候选循环都把
+     同一批 16 个点重采一遍。改为进入候选循环前一次性预取 `curS[16]`，循环内按下标读取。
+     Vulkan `me1` 家族 refine 档（sr=2）每块 uCur 采样 16+400+16+128=560 → 16 次，`me0` 家族
+     144 → 16 次，GLES `CS_ME1_SRC` 384 → 16 次；`me1_sub.comp` 本就每 lane 预取，未改。
+     顺带把 `block` 由 push constant 改为常量 8（调用侧恒传 8），循环边界成为常量便于展开。
+  2. **uniform location 缓存**：`glGetUniformLocation` 全部移出每帧路径，在 program 链接后
+     一次性查询进 7 个 `*Loc` 结构体（`CopyLoc`/`Me0Loc`/`Me1Loc`/`Me2Loc`/`Me3Loc`/`InterpLoc`/
+     `GmvLoc`），每帧热路径调用数归零（此前 32 处）。location 为 -1 时 `glUniform*` 仍是 no-op，
+     与原行为一致。
+  3. **合成着色器提前返回**：静止/近静止保护判断移到 MV 纹理采样之前，静止块省一次采样。
+  4. **ME2 中值滤波去 sqrt**：`length(v[i]) > length(v[i+1])` 改为 `dot(v,v)` 平方比较
+     （先 `vec2()` 提升 highp 防 mediump 下溢），每轮省 8 次、全程省 40 次 sqrt。
+  5. **GMV 直方图清零收窄 + `total` 前置**：只清 `binW²+1` 个 int（GLES 68~788 字节、
+     Vulkan 148~404 字节，-80.8%~-98.3%）。同时把 SSBO 的 `total` 字段移到 `bins` 之前
+     （std430 下偏移 0），修掉「只清 `binW²` 个 int 漏清 `total` → 跨帧累加 → `w=bestC/tot`
+     持续变小 → `step(0.20,w)` 把 GMV 永久判成无、相机运动补偿彻底失效」的 bug。
+  6. **低置信统计异步读回**：原实现每帧 `glMapBufferRange(GL_MAP_READ_BIT)` 同步回读 4 字节，
+     驱动必须 flush 并等待此前全部 GPU 工作完成，worker 线程每帧阻塞一次。改为 3 槽环形
+     + `glFenceSync`：本帧只清零、派发、挂 fence，2 帧后 fence 已 signal 才 map。整帧降级判定
+     （`lowRatio > 0.40`）本身是慢变统计量，容忍 2 帧延迟。
+  7. **置信度回退系数统一**：Vulkan `mci.frag` 原为 `(1.0-conf)*2.0`、GLES `FS_INTERP_SRC`
+     为 `*3.0`，两条路径同置信度下混合比例不同；统一为 3.0。
+  8. **f16 变体无分支化**：`me0_f16.comp` / `me1_f16.comp` 的 `if` 改为 `step`/`min`/`mix`，
+     写法与已验证的 `me0_l2_f16.comp` 一致。
 - **v2.6.16**：修复 GLES 游戏异步路径「插帧间隔」N=2/N=3 完全不生效（30→30）。根因：
   `async_worker_main()` 跳帧帧（`do_insert=false`，`game_interval>1` 时的非插帧帧）只更新
   `lastCurSlot` 却未释放旧 `prevSlot`，4 个环形槽在「插帧→跳帧」循环中逐个卡死在 `state=1`，

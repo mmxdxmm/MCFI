@@ -2,7 +2,9 @@
 // GMV 统计 pass0：L1 场 mvB 直方图（原子累加）。与 GLES CS_GMV0_SRC 同构。
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(set = 0, binding = 0) uniform sampler2D uMV;   // L1 场（mvB，尺寸 mvW1×mvH1）
-layout(set = 0, binding = 1, std430) buffer Hist { int bins[1024]; int total; } hist;
+// 布局：total 放偏移 0、bins 从偏移 4 起 —— CPU 侧只清前 1+binW² 个 int 即可同时覆盖
+// total 与全部实际用到的 bin（binW²≤1024），fill 量从 4100B 降到几十~几百 B。
+layout(set = 0, binding = 1, std430) buffer Hist { int total; int bins[1024]; } hist;
 layout(push_constant) uniform PC { ivec4 uP0; } pc;   // (R, mvW, mvH, binW)
 void main() {
     ivec2 g = ivec2(gl_GlobalInvocationID.xy);

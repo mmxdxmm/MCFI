@@ -394,7 +394,9 @@ int main() {
     // 打开 daemon.log（追加），此后 LOGI/LOGE 同时写 logcat 和该文件
     g_logf = fopen(MCFI_DAEMON_LOG, "ab");
     if (g_logf) { chmod(MCFI_DAEMON_LOG, 0644); setvbuf(g_logf, nullptr, _IOLBF, 0); }
-    LOGI("======== MCFI 守护进程启动 v2.6.15 ========");
+#define STR2(x) #x
+#define STR(x) STR2(x)
+    LOGI("======== MCFI 守护进程启动 %s ========", STR(MCFI_VERSION));
     load_config();
     int port = McfiConfig::parse(g_config_text).panel_port;
 

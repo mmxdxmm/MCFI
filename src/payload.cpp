@@ -215,14 +215,16 @@ void main() {
         fragColor = mix(mid, c, w);
         return;
     }
+    // 静止/近静止保护：两帧亮度差低于阈值 → 直接取当前帧（零 warp 零混合）。
+    // 内容几乎相同时取哪帧视觉无差，彻底消除低纹理/静止区域的矢量抖动与拖影。
+    // 性能：ld 只依赖已采样的 c/p，与运动场无关 → 提前到 MV 采样之前 return，
+    // 静止像素省掉 1 次 MV 纹理采样 + 2 次 warp 采样 + 全部混合/遮挡计算。
+    float ld = abs(dot(c.rgb - p.rgb, vec3(0.299, 0.587, 0.114)));
+    if (ld < uSmooth * 0.0004) { fragColor = c; return; }
     // MCI：按运动矢量双向 warp
     vec4 mv = texture(uMV, vUV);                    // 双线性采样矢量场
     vec2 v = (mv.xy * 2.0 - 1.0) * uRange * uDsTexel;
     float conf = mv.z;
-    // 静止/近静止保护：两帧亮度差低于阈值 → 直接取当前帧（零 warp 零混合）。
-    // 内容几乎相同时取哪帧视觉无差，彻底消除低纹理/静止区域的矢量抖动与拖影。
-    float ld = abs(dot(c.rgb - p.rgb, vec3(0.299, 0.587, 0.114)));
-    if (ld < uSmooth * 0.0004) { fragColor = c; return; }
     vec4 cp = texture(uPrev, vUV - v * 0.5);
     vec4 cc = texture(uCur,  vUV + v * 0.5);
     vec4 mci = mix(cp, cc, 0.5);
@@ -269,13 +271,23 @@ uniform highp int uLv2;    // L2 相对 L1 的下采样倍率：4=1/16(游戏) 2
 void main() {
     ivec2 g = ivec2(gl_GlobalInvocationID.xy);
     int L = uLv2;
-    int dsW = uP0.z, dsH = uP0.w, block = uP0.y, R = uP0.x;
+    int dsW = uP0.z, dsH = uP0.w, block = 8, R = uP0.x;
     int mvW1 = uP1.y, mvH1 = uP1.z;
     int gw = (dsW + block - 1) / block;
     int gh = (dsH + block - 1) / block;
     if (g.x >= gw || g.y >= gh) return;
     vec2 dsSize = vec2(float(dsW), float(dsH));
     vec2 base = (vec2(g * block) + vec2(0.5 * float(block))) / dsSize;
+    // 预取本块 4x4=16 个采样点的当前帧像素：pp 只由块位置决定、与候选无关，
+    // 原实现每个候选循环都把同一批点重采一遍（ME0 144 次、ME1 refine 档 384 次 → 16 次）。
+    // 前提 block == 8（C++ 侧 uP0.y 恒传 8）：固定 16 点、4 列下标。
+    mediump vec3 curS[16];
+    for (int by = 0; by < block; by += 2) {
+        for (int bx = 0; bx < block; bx += 2) {
+            vec2 pp = base + (vec2(float(bx), float(by)) + 0.5 - 0.5 * float(block)) / dsSize;
+            curS[(by >> 1) * 4 + (bx >> 1)] = texture(uCur, pp).rgb;
+        }
+    }
     vec2 mvSize1 = vec2(float(mvW1), float(mvH1));
     // L2 块 g 对应 L1 场位置 g*L（1/L 层 = 1/4 层再缩 L 倍）：时间/空间预测直接采样 L1 场
     vec2 cT = (vec2(g * L) + vec2(0.5 * float(L))) / mvSize1;
@@ -302,7 +314,7 @@ void main() {
         for (int by = 0; by < block; by += 2) {
             for (int bx = 0; bx < block; bx += 2) {
                 vec2 pp = base + (vec2(float(bx), float(by)) + 0.5 - 0.5 * float(block)) / dsSize;
-                mediump vec3 c = texture(uCur, pp).rgb;
+                mediump vec3 c = curS[(by >> 1) * 4 + (bx >> 1)];
                 mediump vec3 q = texture(uPrev, pp - off).rgb;
                 mediump float d = abs(c.r - q.r) + abs(c.g - q.g) + abs(c.b - q.b);
                 if ((bx & 2) != 0) sadB += d; else sadA += d;
@@ -332,7 +344,9 @@ void main() {
 static const char *CS_GMV0_SRC = R"(#version 310 es
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(binding = 0) uniform highp sampler2D uMV;     // L2 场（mvA）
-layout(std430, binding = 1) buffer Hist { int bins[1024]; int total; } hist;
+// 布局：total 放偏移 0、bins 从偏移 4 起 —— CPU 侧只需清前 1+binW² 个 int 就能同时覆盖
+// total 与全部实际用到的 bin（binW²≤1024），清零上传量从 4100B 降到几十~几百 B。
+layout(std430, binding = 1) buffer Hist { int total; int bins[1024]; } hist;
 uniform highp ivec4 uP0;   // (R2, mvW2, mvH2, binW)
 void main() {
     ivec2 g = ivec2(gl_GlobalInvocationID.xy);
@@ -352,7 +366,8 @@ void main() {
 // GMV 统计 pass1：直方图归约找峰值（单 workgroup），写 1×1 GMV 纹理（x,y=归一化矢量 z=峰值占比 w=0）
 static const char *CS_GMV1_SRC = R"(#version 310 es
 layout(local_size_x = 8, local_size_y = 8) in;
-layout(std430, binding = 0) buffer Hist { int bins[1024]; int total; } hist;
+// 布局与 gmv0 对称（total 在偏移 0）：见 CS_GMV0_SRC 注释
+layout(std430, binding = 0) buffer Hist { int total; int bins[1024]; } hist;
 layout(binding = 1, rgba32f) uniform writeonly highp image2D uOut;  // 1×1 GMV
 uniform highp ivec4 uP0;   // (binW, R2, 0, 0)
 void main() {
@@ -392,7 +407,7 @@ uniform highp int uLv2;    // L2 相对 L1 的下采样倍率：4=1/16(游戏) 2
 void main() {
     ivec2 g = ivec2(gl_GlobalInvocationID.xy);
     int L = uLv2;
-    int dsW = uP0.z, dsH = uP0.w, block = uP0.y, R = uP0.x;
+    int dsW = uP0.z, dsH = uP0.w, block = 8, R = uP0.x;
     int R2 = uP1.x, mvW1 = uP1.y, mvH1 = uP1.z;
     // L2 场尺寸由 L1 ds 尺寸按 L 推导（uP1 只有 4 个 int，装不下 mvH2）
     int dsW2 = (dsW + L - 1) / L;
@@ -404,11 +419,21 @@ void main() {
     if (g.x >= gw || g.y >= gh) return;
     vec2 dsSize = vec2(float(dsW), float(dsH));
     vec2 base = (vec2(g * block) + vec2(0.5 * float(block))) / dsSize;
+    // 预取本块 4x4=16 个采样点的当前帧像素：pp 只由块位置决定、与候选无关，
+    // 原实现每个候选循环都把同一批点重采一遍（ME0 144 次、ME1 refine 档 384 次 → 16 次）。
+    // 前提 block == 8（C++ 侧 uP0.y 恒传 8）：固定 16 点、4 列下标。
+    mediump vec3 curS[16];
+    for (int by = 0; by < block; by += 2) {
+        for (int bx = 0; bx < block; bx += 2) {
+            vec2 pp = base + (vec2(float(bx), float(by)) + 0.5 - 0.5 * float(block)) / dsSize;
+            curS[(by >> 1) * 4 + (bx >> 1)] = texture(uCur, pp).rgb;
+        }
+    }
     float zeroSad = 0.0;
     for (int by = 0; by < block; by += 2) {
         for (int bx = 0; bx < block; bx += 2) {
             vec2 pp = base + (vec2(float(bx), float(by)) + 0.5 - 0.5 * float(block)) / dsSize;
-            mediump vec3 c = texture(uCur, pp).rgb;
+            mediump vec3 c = curS[(by >> 1) * 4 + (bx >> 1)];
             mediump vec3 q = texture(uPrev, pp).rgb;
             zeroSad += float(abs(c.r - q.r)) + float(abs(c.g - q.g)) + float(abs(c.b - q.b));
         }
@@ -449,7 +474,7 @@ void main() {
         for (int by = 0; by < block; by += 2) {
             for (int bx = 0; bx < block; bx += 2) {
                 vec2 pp = base + (vec2(float(bx), float(by)) + 0.5 - 0.5 * float(block)) / dsSize;
-                mediump vec3 c = texture(uCur, pp).rgb;
+                mediump vec3 c = curS[(by >> 1) * 4 + (bx >> 1)];
                 mediump vec3 q = texture(uPrev, pp - off).rgb;
                 mediump float d = abs(c.r - q.r) + abs(c.g - q.g) + abs(c.b - q.b);
                 if ((bx & 2) != 0) sadB += d; else sadA += d;
@@ -479,7 +504,7 @@ void main() {
             for (int by = 0; by < block; by += 2) {
                 for (int bx = 0; bx < block; bx += 2) {
                     vec2 pp = base + (vec2(float(bx), float(by)) + 0.5 - 0.5 * float(block)) / dsSize;
-                    mediump vec3 c = texture(uCur, pp).rgb;
+                    mediump vec3 c = curS[(by >> 1) * 4 + (bx >> 1)];
                     mediump vec3 q = texture(uPrev, pp - off).rgb;
                     mediump float d = abs(c.r - q.r) + abs(c.g - q.g) + abs(c.b - q.b);
                     if ((bx & 2) != 0) sadB += d; else sadA += d;
@@ -640,12 +665,14 @@ void main() {
         }
     }
     // 按运动幅度升序冒泡 5 轮：v[4] 即中值矢量（对离群矢量鲁棒）
+    // 性能：比较用 dot(v,v) 平方量替代 length()，length 单调 → 排序结果完全等价，
+    // 每帧省 5×8=40 次 sqrt；vec2() 先提升到 highp 再点乘，避免 mediump 平方下溢。
     for (int r = 0; r < 5; r++) {
         for (int i = 0; i < 8; i += 2) {
-            if (length(v[i]) > length(v[i + 1])) { mediump vec2 t = v[i]; v[i] = v[i + 1]; v[i + 1] = t; }
+            if (dot(vec2(v[i]), vec2(v[i])) > dot(vec2(v[i + 1]), vec2(v[i + 1]))) { mediump vec2 t = v[i]; v[i] = v[i + 1]; v[i + 1] = t; }
         }
         for (int i = 1; i < 8; i += 2) {
-            if (length(v[i]) > length(v[i + 1])) { mediump vec2 t = v[i]; v[i] = v[i + 1]; v[i + 1] = t; }
+            if (dot(vec2(v[i]), vec2(v[i])) > dot(vec2(v[i + 1]), vec2(v[i + 1]))) { mediump vec2 t = v[i]; v[i] = v[i + 1]; v[i + 1] = t; }
         }
     }
     // 中值 + 邻域均值混合：消除块边界矢量跳变（warp 后块状撕裂/折线）
@@ -927,12 +954,12 @@ static void make_fbo(GLuint &fbo, GLuint tex) {
 }
 
 // 用 copy 程序把纹理画满目标视口（线性缩放）
-static void draw_texture(GLuint progCopy, GLuint vao, GLuint tex) {
+static void draw_texture(GLuint progCopy, GLint uTexLoc, GLuint vao, GLuint tex) {
     glUseProgram(progCopy);
     glBindVertexArray(vao);
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, tex);
-    glUniform1i(glGetUniformLocation(progCopy, "uTex"), 0);
+    glUniform1i(uTexLoc, 0);
     glDisable(GL_SCISSOR_TEST);
     glDisable(GL_DEPTH_TEST);
     glDisable(GL_BLEND);
@@ -943,6 +970,65 @@ static void draw_texture(GLuint progCopy, GLuint vao, GLuint tex) {
     glUseProgram(0);
 }
 
+// ============================================================
+// uniform location 缓存
+// 原实现每帧在运动估计/合成热路径里调用 glGetUniformLocation（驱动内按名字做哈希查找，
+// 且要走 program 反射），插一帧要 33 次。这里在 program 创建后一次性查好存进结构体，
+// 热路径只做 glUniform*。location 为 -1（uniform 被优化掉）时 glUniform* 是 no-op，
+// 与原实现语义完全一致。查询必须在最终 program 确定之后做（ME1 会因 mv16/subgroup 重链）。
+// ============================================================
+struct CopyLoc   { GLint uTex = -1; };
+struct Me0Loc    { GLint uP0 = -1, uP1 = -1, uLv2 = -1, uPrev = -1, uCur = -1, uMvPrev = -1; };
+struct Me1Loc    { GLint uP0 = -1, uP1 = -1, uLv2 = -1, uRefine = -1, uSmoothW = -1,
+                          uPrev = -1, uCur = -1, uMVPrev = -1, uMVPrevL1 = -1, uGMV = -1; };
+struct Me2Loc    { GLint uSize = -1, uMV = -1; };
+struct Me3Loc    { GLint uSize = -1, uMV = -1; };
+struct InterpLoc { GLint uPrev = -1, uCur = -1, uMV = -1, uMode = -1,
+                          uStrength = -1, uRange = -1, uSmooth = -1, uDsTexel = -1; };
+struct GmvLoc    { GLint uP0[2] = {-1, -1}, uMV = -1; };   // [0]=直方图 [1]=归约
+
+static void loc_query_copy(GLuint p, CopyLoc &l) {
+    l.uTex = glGetUniformLocation(p, "uTex");
+}
+static void loc_query_me0(GLuint p, Me0Loc &l) {
+    l.uP0 = glGetUniformLocation(p, "uP0");
+    l.uP1 = glGetUniformLocation(p, "uP1");
+    l.uLv2 = glGetUniformLocation(p, "uLv2");
+    l.uPrev = glGetUniformLocation(p, "uPrev");
+    l.uCur = glGetUniformLocation(p, "uCur");
+    l.uMvPrev = glGetUniformLocation(p, "uMvPrev");
+}
+static void loc_query_me1(GLuint p, Me1Loc &l) {
+    l.uP0 = glGetUniformLocation(p, "uP0");
+    l.uP1 = glGetUniformLocation(p, "uP1");
+    l.uLv2 = glGetUniformLocation(p, "uLv2");
+    l.uRefine = glGetUniformLocation(p, "uRefine");
+    l.uSmoothW = glGetUniformLocation(p, "uSmoothW");
+    l.uPrev = glGetUniformLocation(p, "uPrev");
+    l.uCur = glGetUniformLocation(p, "uCur");
+    l.uMVPrev = glGetUniformLocation(p, "uMVPrev");
+    l.uMVPrevL1 = glGetUniformLocation(p, "uMVPrevL1");
+    l.uGMV = glGetUniformLocation(p, "uGMV");
+}
+static void loc_query_me2(GLuint p, Me2Loc &l) {
+    l.uSize = glGetUniformLocation(p, "uSize");
+    l.uMV = glGetUniformLocation(p, "uMV");
+}
+static void loc_query_me3(GLuint p, Me3Loc &l) {
+    l.uSize = glGetUniformLocation(p, "uSize");
+    l.uMV = glGetUniformLocation(p, "uMV");
+}
+static void loc_query_interp(GLuint p, InterpLoc &l) {
+    l.uPrev = glGetUniformLocation(p, "uPrev");
+    l.uCur = glGetUniformLocation(p, "uCur");
+    l.uMV = glGetUniformLocation(p, "uMV");
+    l.uMode = glGetUniformLocation(p, "uMode");
+    l.uStrength = glGetUniformLocation(p, "uStrength");
+    l.uRange = glGetUniformLocation(p, "uRange");
+    l.uSmooth = glGetUniformLocation(p, "uSmooth");
+    l.uDsTexel = glGetUniformLocation(p, "uDsTexel");
+}
+
 // 运行多尺度运动估计（金字塔 3DRS）：prev/cur 为全分辨率纹理。
 //   pass0（L2=1/16 层）：读 mvPrevL1（上一帧 L1 平滑场，时间/空间预测源）+ dsL2，粗搜索写 mvA
 //   pass1（L1=1/4 层）：以 mvA 放大 4 倍为中心 ±1 + 时间预测 + 半像素细化，写 mvB
@@ -951,12 +1037,16 @@ static void draw_texture(GLuint progCopy, GLuint vao, GLuint tex) {
 struct GmvRes {
     GLuint prog[2] = {0, 0};   // CS_GMV0（直方图）/ CS_GMV1（归约）
     GLuint tex = 0;            // 1×1 rgba32f（x,y=归一化 GMV z=峰值占比）
-    GLuint hist = 0;           // SSBO：1024 bins + total（std430）
+    GLuint hist = 0;           // SSBO：total + 1024 bins（std430，total 在偏移 0）
+    GmvLoc loc;                // uniform location 缓存
 };
 static bool gmv_init(GmvRes &g) {
     g.prog[0] = mcfi_link_compute(CS_GMV0_SRC);
     g.prog[1] = mcfi_link_compute(CS_GMV1_SRC);
     if (!g.prog[0] || !g.prog[1]) { LOGE("GMV 程序创建失败"); return false; }
+    g.loc.uP0[0] = glGetUniformLocation(g.prog[0], "uP0");
+    g.loc.uMV    = glGetUniformLocation(g.prog[0], "uMV");
+    g.loc.uP0[1] = glGetUniformLocation(g.prog[1], "uP0");
     glGenTextures(1, &g.tex);
     glBindTexture(GL_TEXTURE_2D, g.tex);
     const float zeroGmv[4] = {0.5f, 0.5f, 0.0f, 0.0f};   // 零运动 + 无 GMV，防降级路径读到垃圾矢量
@@ -982,7 +1072,8 @@ static void gmv_free(GmvRes &g) {
     g = GmvRes{};
 }
 
-static GLuint run_motion_estimation(GLuint progME[2], GLuint progCopy, GLuint vao,
+static GLuint run_motion_estimation(GLuint progME[2], const Me0Loc &l0, const Me1Loc &l1,
+                                    GLuint progCopy, GLint copyUTex, GLuint vao,
                                     GLuint prevFull, GLuint curFull,
                                     GLuint dsTex[4], GLuint dsFbo[4],
                                     GLuint mvPrevL1, GLuint mvA, GLuint mvB,
@@ -995,7 +1086,7 @@ static GLuint run_motion_estimation(GLuint progME[2], GLuint progCopy, GLuint va
     for (int i = 0; i < 4; i++) {
         glBindFramebuffer(GL_FRAMEBUFFER, dsFbo[i]);
         glViewport(0, 0, (i < 2) ? dsW : dsW2, (i < 2) ? dsH : dsH2);
-        draw_texture(progCopy, vao, ((i & 1) == 0) ? prevFull : curFull);
+        draw_texture(progCopy, copyUTex, vao, ((i & 1) == 0) ? prevFull : curFull);
     }
     glMemoryBarrier(GL_TEXTURE_FETCH_BARRIER_BIT);
 
@@ -1003,18 +1094,18 @@ static GLuint run_motion_estimation(GLuint progME[2], GLuint progCopy, GLuint va
 
     // 2. pass0（L2）：3DRS 粗搜索（读 mvPrevL1 + dsL2，writeonly 写 mvA）
     glUseProgram(progME[0]);
-    glUniform4i(glGetUniformLocation(progME[0], "uP0"), R2, 8, dsW2, dsH2);
-    glUniform4i(glGetUniformLocation(progME[0], "uP1"), range, mvW1, mvH1, mvW2);
-    glUniform1i(glGetUniformLocation(progME[0], "uLv2"), lv2);
+    glUniform4i(l0.uP0, R2, 8, dsW2, dsH2);
+    glUniform4i(l0.uP1, range, mvW1, mvH1, mvW2);
+    glUniform1i(l0.uLv2, lv2);
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, dsTex[2]);
-    glUniform1i(glGetUniformLocation(progME[0], "uPrev"), 0);
+    glUniform1i(l0.uPrev, 0);
     glActiveTexture(GL_TEXTURE1);
     glBindTexture(GL_TEXTURE_2D, dsTex[3]);
-    glUniform1i(glGetUniformLocation(progME[0], "uCur"), 1);
+    glUniform1i(l0.uCur, 1);
     glActiveTexture(GL_TEXTURE2);
     glBindTexture(GL_TEXTURE_2D, mvPrevL1);
-    glUniform1i(glGetUniformLocation(progME[0], "uMvPrev"), 2);
+    glUniform1i(l0.uMvPrev, 2);
     glBindImageTexture(3, mvA, 0, GL_FALSE, 0, GL_WRITE_ONLY, mv16 ? GL_RGBA16F : GL_RGBA32F);
     int gw2 = (dsW2 + 7) / 8, gh2 = (dsH2 + 7) / 8;
     glDispatchCompute(gw2, gh2, 1);
@@ -1024,16 +1115,21 @@ static GLuint run_motion_estimation(GLuint progME[2], GLuint progCopy, GLuint va
     //     远景平坦区 3DRS 找不到可靠 MV，由 GMV 候选/合成回退补偿相机运动。
     if (gmv && gmv->prog[0] && gmv->prog[1]) {
         int binW = 2 * R2 + 2;
+        // 只清实际用到的前缀：total（偏移 0）+ bins[0..binW²-1]，即 1+binW² 个 int。
+        // binW=2·R2+2，R2=max(1,range/lv2)：range=4/lv2=4 → binW=4 → 17 个 int(68B)，
+        // range=4/lv2=2 → binW=6 → 37 个 int(148B)；原实现固定清 1025 个 int(4100B)。
+        int clearN = 1 + binW * binW;
+        if (clearN > 1025) clearN = 1025;
         static const int kZero[1025] = {0};
         glBindBuffer(GL_SHADER_STORAGE_BUFFER, gmv->hist);
-        glBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, sizeof(kZero), kZero);
+        glBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, clearN * (GLsizeiptr)sizeof(int), kZero);
         glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
         // CS_GMV0：直方图
         glUseProgram(gmv->prog[0]);
-        glUniform4i(glGetUniformLocation(gmv->prog[0], "uP0"), R2, mvW2, mvH2, binW);
+        glUniform4i(gmv->loc.uP0[0], R2, mvW2, mvH2, binW);
         glActiveTexture(GL_TEXTURE0);
         glBindTexture(GL_TEXTURE_2D, mvA);
-        glUniform1i(glGetUniformLocation(gmv->prog[0], "uMV"), 0);
+        glUniform1i(gmv->loc.uMV, 0);
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 1, gmv->hist);
         int gwv = (mvW2 + 7) / 8, ghv = (mvH2 + 7) / 8;
         if (gwv < 1) gwv = 1;
@@ -1042,7 +1138,7 @@ static GLuint run_motion_estimation(GLuint progME[2], GLuint progCopy, GLuint va
         glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT | GL_SHADER_IMAGE_ACCESS_BARRIER_BIT);
         // CS_GMV1：归约 → 写 GMV 纹理
         glUseProgram(gmv->prog[1]);
-        glUniform4i(glGetUniformLocation(gmv->prog[1], "uP0"), binW, R2, 0, 0);
+        glUniform4i(gmv->loc.uP0[1], binW, R2, 0, 0);
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, gmv->hist);
         glBindImageTexture(1, gmv->tex, 0, GL_FALSE, 0, GL_WRITE_ONLY, GL_RGBA32F);
         glDispatchCompute(1, 1, 1);
@@ -1053,27 +1149,27 @@ static GLuint run_motion_estimation(GLuint progME[2], GLuint progCopy, GLuint va
     // 3. pass1（L1）：mvA 放大为中心 + 时间预测细化，writeonly 写 mvB（始终跑，输出 L1 场）
     if (progME[1]) {
         glUseProgram(progME[1]);
-        glUniform4i(glGetUniformLocation(progME[1], "uP0"), range, 8, dsW, dsH);
-        glUniform4i(glGetUniformLocation(progME[1], "uP1"), R2, mvW1, mvH1, mvW2);
-        glUniform1i(glGetUniformLocation(progME[1], "uLv2"), lv2);
-        glUniform1i(glGetUniformLocation(progME[1], "uRefine"), refine ? 1 : 0);
-        glUniform1f(glGetUniformLocation(progME[1], "uSmoothW"), smoothW);
+        glUniform4i(l1.uP0, range, 8, dsW, dsH);
+        glUniform4i(l1.uP1, R2, mvW1, mvH1, mvW2);
+        glUniform1i(l1.uLv2, lv2);
+        glUniform1i(l1.uRefine, refine ? 1 : 0);
+        glUniform1f(l1.uSmoothW, smoothW);
         glActiveTexture(GL_TEXTURE0);
         glBindTexture(GL_TEXTURE_2D, dsTex[0]);
-        glUniform1i(glGetUniformLocation(progME[1], "uPrev"), 0);
+        glUniform1i(l1.uPrev, 0);
         glActiveTexture(GL_TEXTURE1);
         glBindTexture(GL_TEXTURE_2D, dsTex[1]);
-        glUniform1i(glGetUniformLocation(progME[1], "uCur"), 1);
+        glUniform1i(l1.uCur, 1);
         glActiveTexture(GL_TEXTURE2);
         glBindTexture(GL_TEXTURE_2D, mvA);
-        glUniform1i(glGetUniformLocation(progME[1], "uMVPrev"), 2);
+        glUniform1i(l1.uMVPrev, 2);
         glActiveTexture(GL_TEXTURE3);
         glBindTexture(GL_TEXTURE_2D, mvPrevL1);
-        glUniform1i(glGetUniformLocation(progME[1], "uMVPrevL1"), 3);
+        glUniform1i(l1.uMVPrevL1, 3);
         if (gmv && gmv->tex) {
             glActiveTexture(GL_TEXTURE5);
             glBindTexture(GL_TEXTURE_2D, gmv->tex);
-            glUniform1i(glGetUniformLocation(progME[1], "uGMV"), 5);
+            glUniform1i(l1.uGMV, 5);
         }
         glBindImageTexture(4, mvB, 0, GL_FALSE, 0, GL_WRITE_ONLY, mv16 ? GL_RGBA16F : GL_RGBA32F);
         int gw = (dsW + 7) / 8, gh = (dsH + 7) / 8;
@@ -1084,50 +1180,104 @@ static GLuint run_motion_estimation(GLuint progME[2], GLuint progCopy, GLuint va
     return mvA;
 }
 
-// 中值平滑 + 低置信统计：读 mv 输入（mvA/mvB），写 mvC，SSBO 统计低置信块数并读回，
-// 返回低置信占比（0~1）。此函数会在 worker 线程同步读回 GPU 结果（4 字节，开销可忽略）。
-static float run_motion_smooth_stats(GLuint progME[4], GLuint inMV, GLuint outMV,
-                                     GLuint statsBuf, int mvW, int mvH, bool mv16 = false) {
+// 低置信统计环：GPU 侧 atomicAdd 计数 + 延迟 2 帧异步读回。
+// 原实现每帧 glMapBufferRange(GL_MAP_READ_BIT) 同步回读 4 字节：驱动必须 flush 并等前面
+// 全部 GPU 工作完成才能返回，worker 线程每帧卡一次（注释里写的「开销可忽略」不成立）。
+// 改成环形 3 槽：本帧只清零+派发+挂 fence，2 帧后 fence 已 signal 才 map（此时不阻塞）。
+// 整帧降级判定容忍 2 帧延迟——它本来就是慢变统计量，不影响观感。
+// 槽位时序：帧 k 读 (k-2)%3、写 k%3，槽在读后第 3 帧才被重写，读写永不重叠。
+#define STATS_RING 3
+struct StatsRing {
+    GLuint buf[STATS_RING] = {0, 0, 0};
+    GLsync fence[STATS_RING] = {nullptr, nullptr, nullptr};
+    int head = 0;                 // 本帧写入槽
+    float lastRatio = 0.0f;       // 最近一次成功读回的低置信占比
+};
+
+static bool stats_init(StatsRing &sr) {
+    for (int i = 0; i < STATS_RING; i++) {
+        glGenBuffers(1, &sr.buf[i]);
+        glBindBuffer(GL_SHADER_STORAGE_BUFFER, sr.buf[i]);
+        uint32_t zero = 0;
+        glBufferData(GL_SHADER_STORAGE_BUFFER, sizeof(zero), &zero, GL_DYNAMIC_DRAW);
+        sr.fence[i] = nullptr;
+    }
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
+    sr.head = 0;
+    sr.lastRatio = 0.0f;
+    return sr.buf[0] != 0;
+}
+
+static void stats_free(StatsRing &sr) {
+    for (int i = 0; i < STATS_RING; i++) {
+        if (sr.fence[i]) { glDeleteSync(sr.fence[i]); sr.fence[i] = nullptr; }
+        if (sr.buf[i]) glDeleteBuffers(1, &sr.buf[i]);
+        sr.buf[i] = 0;
+    }
+}
+
+// 中值平滑 + 低置信统计：读 mv 输入（mvA/mvB），写 mvC，SSBO 统计低置信块数。
+// 返回值是「2 帧前那一轮」的低置信占比（异步读回，不阻塞 worker）；前 2 帧无数据返回 0。
+static float run_motion_smooth_stats(GLuint progME[4], const Me2Loc &l2, const Me3Loc &l3,
+                                     GLuint inMV, GLuint outMV, StatsRing &sr,
+                                     int mvW, int mvH, bool mv16 = false) {
     int gw = (mvW + 7) / 8, gh = (mvH + 7) / 8;
     if (gw <= 0 || gh <= 0) return 0.0f;
 
-    // 平滑：inMV(sampler) -> outMV(writeonly image)
+    // 1) 回收 2 帧前那一槽：fence 已 signal → map 立即返回，不等 GPU
+    int old = (sr.head + 1) % STATS_RING;
+    if (sr.fence[old]) {
+        GLenum st = glClientWaitSync(sr.fence[old], GL_SYNC_FLUSH_COMMANDS_BIT, 0);
+        if (st == GL_ALREADY_SIGNALED || st == GL_CONDITION_SATISFIED) {
+            glDeleteSync(sr.fence[old]);
+            sr.fence[old] = nullptr;
+            uint32_t low = 0;
+            glBindBuffer(GL_SHADER_STORAGE_BUFFER, sr.buf[old]);
+            void *ptr = glMapBufferRange(GL_SHADER_STORAGE_BUFFER, 0, sizeof(low), GL_MAP_READ_BIT);
+            if (ptr) {
+                memcpy(&low, ptr, sizeof(low));
+                glUnmapBuffer(GL_SHADER_STORAGE_BUFFER);
+            }
+            glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
+            sr.lastRatio = (float)low / (float)(mvW * mvH);
+        }
+        // 未 signal：GPU 仍在积压，丢弃该样本，沿用上一轮占比
+    }
+
+    // 2) 平滑：inMV(sampler) -> outMV(writeonly image)
     glUseProgram(progME[2]);
-    glUniform2i(glGetUniformLocation(progME[2], "uSize"), mvW, mvH);
+    glUniform2i(l2.uSize, mvW, mvH);
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, inMV);
-    glUniform1i(glGetUniformLocation(progME[2], "uMV"), 0);
+    glUniform1i(l2.uMV, 0);
     glBindImageTexture(1, outMV, 0, GL_FALSE, 0, GL_WRITE_ONLY, mv16 ? GL_RGBA16F : GL_RGBA32F);
     glDispatchCompute(gw, gh, 1);
     glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT | GL_TEXTURE_FETCH_BARRIER_BIT);
 
-    // 清统计计数
+    // 3) 清本帧槽计数（该槽 3 帧内没被 GPU 用过，glBufferSubData 不会触发隐式同步）
+    int cur = sr.head;
+    if (sr.fence[cur]) { glDeleteSync(sr.fence[cur]); sr.fence[cur] = nullptr; }  // 上轮未回收：丢弃样本
     uint32_t zero = 0;
-    glBindBuffer(GL_SHADER_STORAGE_BUFFER, statsBuf);
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, sr.buf[cur]);
     glBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, sizeof(zero), &zero);
 
-    // 统计：outMV(sampler) -> SSBO atomicAdd
+    // 4) 统计：outMV(sampler) -> SSBO atomicAdd
     glUseProgram(progME[3]);
-    glUniform2i(glGetUniformLocation(progME[3], "uSize"), mvW, mvH);
+    glUniform2i(l3.uSize, mvW, mvH);
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, outMV);
-    glUniform1i(glGetUniformLocation(progME[3], "uMV"), 0);
-    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 1, statsBuf);
+    glUniform1i(l3.uMV, 0);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 1, sr.buf[cur]);
     glDispatchCompute(gw, gh, 1);
     glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
 
-    uint32_t low = 0;
-    void *ptr = glMapBufferRange(GL_SHADER_STORAGE_BUFFER, 0, sizeof(low), GL_MAP_READ_BIT);
-    if (ptr) {
-        memcpy(&low, ptr, sizeof(low));
-        glUnmapBuffer(GL_SHADER_STORAGE_BUFFER);
-    }
-    glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
-    return (float)low / (float)(mvW * mvH);
+    sr.fence[cur] = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+    sr.head = (cur + 1) % STATS_RING;
+    return sr.lastRatio;
 }
 
 // 运动补偿合成：把中间帧画到 dstFbo（0=默认帧缓冲）
-static void run_mci_pass(GLuint progInterp, GLuint vao,
+static void run_mci_pass(GLuint progInterp, const InterpLoc &li, GLuint vao,
                          GLuint prevFull, GLuint curFull, GLuint mvTex,
                          GLuint dstFbo, int w, int h, int dsW, int dsH,
                          int mode, float strength, int range, float smooth = 60.0f) {
@@ -1137,19 +1287,18 @@ static void run_mci_pass(GLuint progInterp, GLuint vao,
     glBindVertexArray(vao);
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, prevFull);
-    glUniform1i(glGetUniformLocation(progInterp, "uPrev"), 0);
+    glUniform1i(li.uPrev, 0);
     glActiveTexture(GL_TEXTURE1);
     glBindTexture(GL_TEXTURE_2D, curFull);
-    glUniform1i(glGetUniformLocation(progInterp, "uCur"), 1);
+    glUniform1i(li.uCur, 1);
     glActiveTexture(GL_TEXTURE2);
     glBindTexture(GL_TEXTURE_2D, mvTex);
-    glUniform1i(glGetUniformLocation(progInterp, "uMV"), 2);
-    glUniform1i(glGetUniformLocation(progInterp, "uMode"), mode);
-    glUniform1f(glGetUniformLocation(progInterp, "uStrength"), strength);
-    glUniform1f(glGetUniformLocation(progInterp, "uRange"), (float)range);
-    glUniform1f(glGetUniformLocation(progInterp, "uSmooth"), smooth);
-    glUniform2f(glGetUniformLocation(progInterp, "uDsTexel"),
-                1.0f / (float)dsW, 1.0f / (float)dsH);
+    glUniform1i(li.uMV, 2);
+    glUniform1i(li.uMode, mode);
+    glUniform1f(li.uStrength, strength);
+    glUniform1f(li.uRange, (float)range);
+    glUniform1f(li.uSmooth, smooth);
+    glUniform2f(li.uDsTexel, 1.0f / (float)dsW, 1.0f / (float)dsH);
     glDisable(GL_SCISSOR_TEST);
     glDisable(GL_DEPTH_TEST);
     glDisable(GL_BLEND);
@@ -1228,6 +1377,8 @@ struct AsyncCtx {
     EGLSurface pbuf = EGL_NO_SURFACE;
 
     GLuint progCopy = 0, progInterp = 0, progME[4] = {0, 0, 0, 0}, vao = 0;
+    CopyLoc locCopy; InterpLoc locInterp;
+    Me0Loc locMe0; Me1Loc locMe1; Me2Loc locMe2; Me3Loc locMe3;
     struct Slot {
         GLuint tex = 0, fbo = 0;
         GLsync copySync = nullptr;
@@ -1243,7 +1394,7 @@ struct AsyncCtx {
     int lastPresented = 0;           // app 线程局部（仅 hook 线程访问）
     GLuint dsTex[4] = {0, 0, 0, 0}, dsFbo[4] = {0, 0, 0, 0};  // [0]=prev 1/4 [1]=cur 1/4 [2]=prev 1/16 [3]=cur 1/16
     GLuint mvTex[3] = {0, 0, 0};     // mvA=L2 粗场(1/16 层) mvB=L1 场(1/4 层) mvC=L1 平滑输出(也是下一帧时间预测源)
-    GLuint statsBuf = 0;             // 低置信块计数 SSBO（4 字节）
+    StatsRing stats;                 // 低置信块计数（3 槽环形，异步读回）
     GmvRes gmv;                      // GMV 直方图/输出
     int w = 0, h = 0, dsW = 0, dsH = 0, dsW2 = 0, dsH2 = 0;
     int mvW1 = 0, mvH1 = 0, mvW2 = 0, mvH2 = 0;
@@ -1371,7 +1522,8 @@ static void async_worker_main(AsyncCtx *a) {
             if (a->meOk) {
                 // 多尺度 3DRS：mvPrevL1 = 上一帧平滑场 mvC（时间/空间预测源），
                 // 粗场写 mvA（L2），细场写 mvB（L1），平滑输出 mvC 作为下一帧预测源
-                GLuint mvOut = run_motion_estimation(a->progME, a->progCopy, a->vao,
+                GLuint mvOut = run_motion_estimation(a->progME, a->locMe0, a->locMe1,
+                                                     a->progCopy, a->locCopy.uTex, a->vao,
                                                      a->slots[prevSlot].tex, a->slots[slot].tex,
                                                      a->dsTex, a->dsFbo,
                                                      a->mvTex[2],
@@ -1382,8 +1534,9 @@ static void async_worker_main(AsyncCtx *a) {
                                                      a->mvW1, a->mvH1, a->mvW2, a->mvH2,
                                                      range, refine, cfg.smooth / 100.0f, &a->gmv, 4, a->mv16);
                 // 中值平滑 + 低置信整体降级：噪声视频/直播低置信块占比高 → 整帧普通混合（不逐块 warp，杜绝闪烁）
-                float lowRatio = run_motion_smooth_stats(a->progME, mvOut, a->mvTex[2],
-                                                         a->statsBuf, a->mvW1, a->mvH1, a->mv16);
+                float lowRatio = run_motion_smooth_stats(a->progME, a->locMe2, a->locMe3,
+                                                         mvOut, a->mvTex[2],
+                                                         a->stats, a->mvW1, a->mvH1, a->mv16);
                 int imode = cfg.interp_mode;
                 if (lowRatio > 0.40f) imode = 1;
                 static long s_deg_cnt = 0, s_tot_cnt = 0;
@@ -1392,13 +1545,13 @@ static void async_worker_main(AsyncCtx *a) {
                 if ((s_tot_cnt % 300) == 0) {
                     LOGI("GLES MCI 低置信统计: %ld/%ld 帧整帧降级混合 (占比阈值0.40)", s_deg_cnt, s_tot_cnt);
                 }
-                run_mci_pass(a->progInterp, a->vao,
+                run_mci_pass(a->progInterp, a->locInterp, a->vao,
                              a->slots[prevSlot].tex, a->slots[slot].tex,
                              a->mvTex[2], a->genFbo,
                              a->w, a->h, a->dsW, a->dsH,
                              imode, cfg.strength / 100.0f, range, (float)cfg.smooth);
             } else {
-                run_mci_pass(a->progInterp, a->vao,
+                run_mci_pass(a->progInterp, a->locInterp, a->vao,
                              a->slots[prevSlot].tex, a->slots[slot].tex,
                              a->mvTex[0], a->genFbo,
                              a->w, a->h, a->dsW, a->dsH,
@@ -1535,6 +1688,14 @@ static bool async_init(AsyncCtx *a, EGLContext appCtx, int w, int h) {
     } else {
         LOGE("当前 GLES 无 compute 支持，运动补偿降级为普通混合");
     }
+    // uniform location 一次性缓存（热路径不再调 glGetUniformLocation）。
+    // 必须放在 ME1 最终确定之后：mv16/subgroup 回退会重链 progME[1]。
+    if (a->progCopy) loc_query_copy(a->progCopy, a->locCopy);
+    if (a->progInterp) loc_query_interp(a->progInterp, a->locInterp);
+    if (a->progME[0]) loc_query_me0(a->progME[0], a->locMe0);
+    if (a->progME[1]) loc_query_me1(a->progME[1], a->locMe1);
+    if (a->progME[2]) loc_query_me2(a->progME[2], a->locMe2);
+    if (a->progME[3]) loc_query_me3(a->progME[3], a->locMe3);
     glGenVertexArrays(1, &a->vao);
     for (int i = 0; i < ASYNC_SLOTS; i++) {
         make_tex(a->slots[i].tex, w, h);
@@ -1567,11 +1728,7 @@ static bool async_init(AsyncCtx *a, EGLContext appCtx, int w, int h) {
         }
         glBindTexture(GL_TEXTURE_2D, 0);
     }
-    glGenBuffers(1, &a->statsBuf);
-    glBindBuffer(GL_SHADER_STORAGE_BUFFER, a->statsBuf);
-    uint32_t zero = 0;
-    glBufferData(GL_SHADER_STORAGE_BUFFER, sizeof(zero), &zero, GL_DYNAMIC_DRAW);
-    glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
+    stats_init(a->stats);
 
     if (a->meOk && !gmv_init(a->gmv)) a->meOk = false;   // GMV 失败不致命，仅无 GMV
 
@@ -1614,7 +1771,7 @@ static void async_free_egl_gl(AsyncCtx *a) {
     if (a->progME[1]) glDeleteProgram(a->progME[1]);
     if (a->progME[2]) glDeleteProgram(a->progME[2]);
     if (a->progME[3]) glDeleteProgram(a->progME[3]);
-    if (a->statsBuf) glDeleteBuffers(1, &a->statsBuf);
+    stats_free(a->stats);
     if (a->vao) glDeleteVertexArrays(1, &a->vao);
     for (int i = 0; i < ASYNC_SLOTS; i++) {
         if (a->slots[i].tex) glDeleteTextures(1, &a->slots[i].tex);
@@ -1632,7 +1789,6 @@ static void async_free_egl_gl(AsyncCtx *a) {
     a->genTex = 0; a->genFbo = 0;
     for (int i = 0; i < 4; i++) { a->dsTex[i] = 0; a->dsFbo[i] = 0; }
     a->mvTex[0] = a->mvTex[1] = a->mvTex[2] = 0;
-    a->statsBuf = 0;
     a->progCopy = a->progInterp = 0;
     a->progME[0] = a->progME[1] = a->progME[2] = a->progME[3] = 0;
     a->vao = 0;
@@ -1762,14 +1918,14 @@ static void async_game_path(EGLDisplay dpy, EGLSurface surf, int w, int h) {
                 glBindFramebuffer(GL_FRAMEBUFFER, 0);
                 glViewport(0, 0, w, h);
                 // genTex 由 worker 在另一 context 写入，已由下游 fence（glClientWaitSync）保证 GPU 完成
-                draw_texture(a->progCopy, a->vao, a->genTex);
+                draw_texture(a->progCopy, a->locCopy.uTex, a->vao, a->genTex);
                 mcfi_set_pts(dpy, surf, 1);
                 g_pts_pending = true;
                 orig_eglSwapBuffers(dpy, surf);
                 // 把真实帧画回默认帧缓冲（外层原始 Swap 呈现）
                 glBindFramebuffer(GL_FRAMEBUFFER, 0);
                 glViewport(0, 0, w, h);
-                draw_texture(a->progCopy, a->vao, a->slots[freeSlot].tex);
+                draw_texture(a->progCopy, a->locCopy.uTex, a->vao, a->slots[freeSlot].tex);
                 restoreState(stt);
             }
             a->genConsumed = 1;
@@ -1790,9 +1946,11 @@ struct VideoCtx {
     EGLDisplay dpy = EGL_NO_DISPLAY;
     EGLContext appCtx = EGL_NO_CONTEXT;
     GLuint progCopy = 0, progInterp = 0, progME[4] = {0, 0, 0, 0}, vao = 0;
+    CopyLoc locCopy; InterpLoc locInterp;
+    Me0Loc locMe0; Me1Loc locMe1; Me2Loc locMe2; Me3Loc locMe3;
     GLuint dsTex[4] = {0, 0, 0, 0}, dsFbo[4] = {0, 0, 0, 0};
     GLuint mvTex[3] = {0, 0, 0};     // mvA(L2) mvB(L1) mvC(L1 平滑/时间源)
-    GLuint statsBuf = 0;
+    StatsRing stats;                 // 低置信块计数（3 槽环形，异步读回）
     GmvRes gmv;                      // GMV 直方图/输出
     GLuint prevTex = 0, prevFbo = 0, curTex = 0, curFbo = 0;  // 真实帧缓存（双槽）
     GLuint genTex = 0, genFbo = 0;
@@ -1818,7 +1976,7 @@ static void video_free(VideoCtx *v) {
     if (v->progInterp) glDeleteProgram(v->progInterp);
     for (int i = 0; i < 4; i++) if (v->progME[i]) glDeleteProgram(v->progME[i]);
     if (v->vao) glDeleteVertexArrays(1, &v->vao);
-    if (v->statsBuf) glDeleteBuffers(1, &v->statsBuf);
+    stats_free(v->stats);
     if (v->prevTex) glDeleteTextures(1, &v->prevTex);
     if (v->prevFbo) glDeleteFramebuffers(1, &v->prevFbo);
     if (v->curTex) glDeleteTextures(1, &v->curTex);
@@ -1873,6 +2031,13 @@ static bool video_init(VideoCtx *v, EGLContext ctx, int w, int h) {
             v->meOk = false;
         }
     }
+    // uniform location 一次性缓存（热路径不再调 glGetUniformLocation）；ME1 回退后重查
+    if (v->progCopy) loc_query_copy(v->progCopy, v->locCopy);
+    if (v->progInterp) loc_query_interp(v->progInterp, v->locInterp);
+    if (v->progME[0]) loc_query_me0(v->progME[0], v->locMe0);
+    if (v->progME[1]) loc_query_me1(v->progME[1], v->locMe1);
+    if (v->progME[2]) loc_query_me2(v->progME[2], v->locMe2);
+    if (v->progME[3]) loc_query_me3(v->progME[3], v->locMe3);
     glGenVertexArrays(1, &v->vao);
     make_tex(v->prevTex, w, h); make_fbo(v->prevFbo, v->prevTex);
     make_tex(v->curTex, w, h);  make_fbo(v->curFbo, v->curTex);
@@ -1899,11 +2064,7 @@ static bool video_init(VideoCtx *v, EGLContext ctx, int w, int h) {
         }
         glBindTexture(GL_TEXTURE_2D, 0);
     }
-    glGenBuffers(1, &v->statsBuf);
-    glBindBuffer(GL_SHADER_STORAGE_BUFFER, v->statsBuf);
-    uint32_t zero = 0;
-    glBufferData(GL_SHADER_STORAGE_BUFFER, sizeof(zero), &zero, GL_DYNAMIC_DRAW);
-    glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
+    stats_init(v->stats);
     if (v->meOk && !gmv_init(v->gmv)) v->meOk = false;
     if (!v->progCopy || !v->progInterp) {
         LOGE("GLES 视频程序创建失败");
@@ -2022,22 +2183,24 @@ static void video_interp_sync(EGLDisplay dpy, EGLSurface surf, int w, int h) {
         // 视频模式算法独立配置（video_interp_mode，默认普通混合）
         int imode = cfg.video_interp_mode;
         if (v->meOk) {
-            GLuint mvOut = run_motion_estimation(v->progME, v->progCopy, v->vao,
+            GLuint mvOut = run_motion_estimation(v->progME, v->locMe0, v->locMe1,
+                                                 v->progCopy, v->locCopy.uTex, v->vao,
                                                  v->prevTex, v->curTex,
                                                  v->dsTex, v->dsFbo,
                                                  v->mvTex[2], v->mvTex[0], v->mvTex[1],
                                                  w, h, v->dsW, v->dsH, v->dsW2, v->dsH2,
                                                  v->mvW1, v->mvH1, v->mvW2, v->mvH2,
                                                  range, refine, cfg.smooth / 100.0f, &v->gmv, 2, v->mv16);
-            float lowRatio = run_motion_smooth_stats(v->progME, mvOut, v->mvTex[2],
-                                                     v->statsBuf, v->mvW1, v->mvH1, v->mv16);
+            float lowRatio = run_motion_smooth_stats(v->progME, v->locMe2, v->locMe3,
+                                                     mvOut, v->mvTex[2],
+                                                     v->stats, v->mvW1, v->mvH1, v->mv16);
             if (lowRatio > 0.40f) imode = 1;
-            run_mci_pass(v->progInterp, v->vao,
+            run_mci_pass(v->progInterp, v->locInterp, v->vao,
                          v->prevTex, v->curTex, v->mvTex[2], v->genFbo,
                          w, h, v->dsW, v->dsH,
                          imode, cfg.strength / 100.0f, range, (float)cfg.smooth);
         } else {
-            run_mci_pass(v->progInterp, v->vao,
+            run_mci_pass(v->progInterp, v->locInterp, v->vao,
                          v->prevTex, v->curTex, v->mvTex[0], v->genFbo,
                          w, h, v->dsW, v->dsH,
                          1, cfg.strength / 100.0f, range, (float)cfg.smooth);
@@ -2045,14 +2208,14 @@ static void video_interp_sync(EGLDisplay dpy, EGLSurface surf, int w, int h) {
         // 呈现中间帧（时间戳注入：A.5 上屏于下一个 vsync）
         glBindFramebuffer(GL_FRAMEBUFFER, 0);
         glViewport(0, 0, w, h);
-        draw_texture(v->progCopy, v->vao, v->genTex);
+        draw_texture(v->progCopy, v->locCopy.uTex, v->vao, v->genTex);
         mcfi_set_pts(dpy, surf, 1);
         g_pts_pending = true;
         orig_eglSwapBuffers(dpy, surf);
         // 真实帧画回默认帧缓冲（外层原始 Swap 呈现）
         glBindFramebuffer(GL_FRAMEBUFFER, 0);
         glViewport(0, 0, w, h);
-        draw_texture(v->progCopy, v->vao, v->curTex);
+        draw_texture(v->progCopy, v->locCopy.uTex, v->vao, v->curTex);
     }
 
     // 3. cur → prev 交换

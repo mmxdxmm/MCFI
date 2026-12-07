@@ -1819,8 +1819,12 @@ static void process_pending_frame(PendingFrame &pf, const McfiConfig &cfg) {
         // ---- GMV（全局运动向量）：L1 粗场直方图 → 归约找主导运动 → 1×1 纹理 ----
         if (cx->gmv0_pipeline && cx->gmv1_pipeline) {
             int binW = 2 * range + 2;
-            // 清直方图（GPU 侧）
-            f.CmdFillBuffer(cmd, cx->hist_buf, 0, (1024 + 1) * sizeof(int), 0);
+            // 只清实际用到的前缀：total（偏移 0）+ bins[0..binW²-1]，即 1+binW² 个 int。
+            // Vulkan 侧 range ∈ {2,4}（perf_level≥1 收紧到 2）→ binW ∈ {6,10} → 148B/404B；
+            // 原实现固定清 1025 个 int = 4100B。
+            int fillN = 1 + binW * binW;
+            if (fillN > 1025) fillN = 1025;
+            f.CmdFillBuffer(cmd, cx->hist_buf, 0, (VkDeviceSize)fillN * sizeof(int), 0);
             buffer_barrier(dc, cmd, cx->hist_buf,
                            VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
                            VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);

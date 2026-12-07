@@ -40,3 +40,11 @@ add_executable(mcfid src/daemon.cpp)
 target_link_libraries(mcfid log)
 set_target_properties(mcfid PROPERTIES OUTPUT_NAME "mcfid")
 target_link_options(mcfid PRIVATE -static-libstdc++)
+# 版本号单一来源：module/module.prop 的 version 字段（build.sh 已按同一字段传 MCFI_VERSION）。
+# 若未传（直接用 cmake 配置），退化为模块当前版本，保证横幅不会与 module.prop 脱节。
+if(NOT DEFINED MCFI_VERSION)
+    file(READ "${CMAKE_CURRENT_SOURCE_DIR}/module/module.prop" _mcfi_prop)
+    string(REGEX MATCH "version=([^\r\n]+)" _mcfi_ver "${_mcfi_prop}")
+    set(MCFI_VERSION "${CMAKE_MATCH_1}")
+endif()
+target_compile_definitions(mcfid PRIVATE MCFI_VERSION="${MCFI_VERSION}")

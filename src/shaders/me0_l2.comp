@@ -22,13 +22,23 @@ layout(push_constant) uniform PC { ivec4 uP0; } pc;
 
 void main() {
     ivec2 g = ivec2(gl_GlobalInvocationID.xy);
-    int dsW2 = pc.uP0.z, dsH2 = pc.uP0.w, block = pc.uP0.y, R2 = pc.uP0.x;
+    int dsW2 = pc.uP0.z, dsH2 = pc.uP0.w, block = 8, R2 = pc.uP0.x;
     int gw2 = (dsW2 + block - 1) / block;
     int gh2 = (dsH2 + block - 1) / block;
     if (g.x >= gw2 || g.y >= gh2) return;
 
     vec2 dsSize = vec2(float(dsW2), float(dsH2));
     vec2 base = (vec2(g * block) + vec2(0.5 * float(block))) / dsSize;
+    // 预取本块 4x4=16 个采样点的当前帧像素：pp 只由块位置决定、与候选无关，
+    // 原实现每个候选循环都把同一批点重采一遍（me1 refine 档 560 次 → 16 次）。
+    // 前提 block == 8（C++ 侧 uP0.y 恒传 8）：固定 16 点、4 列下标。
+    vec3 curS[16];
+    for (int by = 0; by < block; by += 2) {
+        for (int bx = 0; bx < block; bx += 2) {
+            vec2 pp = base + (vec2(float(bx), float(by)) + 0.5 - 0.5 * float(block)) / dsSize;
+            curS[(by >> 1) * 4 + (bx >> 1)] = texture(uCur, pp).rgb;
+        }
+    }
     vec2 mvSize = vec2(float(gw2), float(gh2));
 
     // 时间预测（上一帧同块）+ 空间预测（左/上/右上邻块）
@@ -54,7 +64,7 @@ void main() {
         for (int by = 0; by < block; by += 2) {
             for (int bx = 0; bx < block; bx += 2) {
                 vec2 pp = base + (vec2(float(bx), float(by)) + 0.5 - 0.5 * float(block)) / dsSize;
-                vec3 c = texture(uCur, pp).rgb;
+                vec3 c = curS[(by >> 1) * 4 + (bx >> 1)];
                 vec3 q = texture(uPrev, pp - off).rgb;
                 sad += abs(c.r - q.r) + abs(c.g - q.g) + abs(c.b - q.b);
             }

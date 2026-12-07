@@ -2195,11 +2195,26 @@ static void video_interp_sync(EGLDisplay dpy, EGLSurface surf, int w, int h) {
                                                      mvOut, v->mvTex[2],
                                                      v->stats, v->mvW1, v->mvH1, v->mv16);
             if (lowRatio > 0.40f) imode = 1;
+            // 视频同步路径的降级统计：与游戏异步路径（s_deg_cnt）对称，
+            // 否则「设了 MCI 却跑混合」在日志里完全看不出来。
+            static long s_vdeg_cnt = 0, s_vtot_cnt = 0;
+            s_vtot_cnt++;
+            if (imode != cfg.video_interp_mode) s_vdeg_cnt++;
+            if ((s_vtot_cnt % 300) == 0) {
+                LOGI("GLES 视频 MCI 低置信统计: %ld/%ld 帧整帧降级混合 (配置算法=%s 阈值0.40)",
+                     s_vdeg_cnt, s_vtot_cnt, mcfi_algo_name(cfg.video_interp_mode));
+            }
             run_mci_pass(v->progInterp, v->locInterp, v->vao,
                          v->prevTex, v->curTex, v->mvTex[2], v->genFbo,
                          w, h, v->dsW, v->dsH,
                          imode, cfg.strength / 100.0f, range, (float)cfg.smooth);
         } else {
+            static bool s_vme_warned = false;
+            if (!s_vme_warned) {
+                s_vme_warned = true;
+                LOGI("GLES 视频: 运动估计不可用(meOk=0)，配置算法=%s 被强制降级为普通混合",
+                     mcfi_algo_name(cfg.video_interp_mode));
+            }
             run_mci_pass(v->progInterp, v->locInterp, v->vao,
                          v->prevTex, v->curTex, v->mvTex[0], v->genFbo,
                          w, h, v->dsW, v->dsH,
@@ -2285,10 +2300,13 @@ static EGLBoolean my_eglSwapBuffers(EGLDisplay dpy, EGLSurface surf) {
                             nc.strength != g_cfg.strength || nc.game_interval != g_cfg.game_interval ||
                             nc.video_interval != g_cfg.video_interval ||
                             nc.me_quality != g_cfg.me_quality) {
-                            LOGI("配置热更新: enabled=%d 算法=%s 视频算法=%s strength=%d 游戏间隔=%d 视频间隔=%d me=%d",
+                            LOGI("配置热更新: enabled=%d 算法=%s 视频算法=%s strength=%d 游戏间隔=%d 视频间隔=%d me=%d vk_mci=%d",
                                  nc.enabled, mcfi_algo_name(nc.interp_mode),
                                  mcfi_algo_name(nc.video_interp_mode),
-                                 nc.strength, nc.game_interval, nc.video_interval, nc.me_quality);
+                                 nc.strength, nc.game_interval, nc.video_interval, nc.me_quality, nc.vk_mci);
+                        }
+                        if (!nc.enabled) {
+                            LOGI("配置热更新: 补帧总开关 enabled=0，配置里的算法/强度等当前都不会生效；请在面板打开「启用补帧」");
                         }
                         g_cfg = nc;
                     }

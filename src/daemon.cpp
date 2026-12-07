@@ -285,7 +285,14 @@ static void handle_http(Conn &c) {
                 http_respond(c, 413, "text/plain", "too large", true);
                 return;
             }
-            McfiConfig parsed = McfiConfig::parse(body);
+            // 增量合并：只覆盖 body 里真正出现的键。
+            // 旧版/第三方/部分写入的客户端若缺字段，直接 parse(body).dump() 会把缺的那些
+            // 静默重置成默认值（video_interp_mode 默认 1=普通混合），表现就是
+            // 「面板里改了视频算法，日志却还是普通混合」。
+            // parse 按行顺序覆盖，故「旧配置在前 + body 在后」即等价于逐键 overlay。
+            std::string base = read_file_str(MCFI_CONFIG);
+            if (base.empty()) base = McfiConfig().dump();
+            McfiConfig parsed = McfiConfig::parse(base + "\n" + body);
             save_config(parsed.dump());
             http_respond(c, 200, "application/json", "{\"ok\":true}", true);
             return;

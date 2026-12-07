@@ -199,6 +199,7 @@
 const $ = id => document.getElementById(id);
 const status = (msg, ok) => { const s = $('status'); s.textContent = msg; s.className = ok ? 'ok' : 'err'; };
 
+let g_panelPort = '4400';
 function render(cfg) {
   const kv = {};
   cfg.split('\n').forEach(l => {
@@ -207,6 +208,7 @@ function render(cfg) {
     const i = l.indexOf('=');
     if (i > 0) kv[l.slice(0, i).trim()] = l.slice(i + 1).trim();
   });
+  if (kv.panel_port) g_panelPort = kv.panel_port;
   $('enabled').checked = kv.enabled === '1' || kv.enabled === 'true';
   $('target_mode').value = kv.target_mode ?? '1';
   $('targets').value = kv.targets ?? '';
@@ -242,7 +244,7 @@ function collect() {
     'video_interval=' + $('video_interval').value,
     'me_quality=' + $('me_quality').value,
     'me_mv16=' + ($('me_mv16').checked ? 1 : 0),
-    'panel_port=4400',
+    'panel_port=' + g_panelPort,
     'log_level=' + ($('log_level').checked ? 1 : 0),
     'vk_mci=' + ($('vk_mci').checked ? 1 : 0),
     'pts_align_gles=' + ($('pts_align_gles').checked ? 1 : 0),

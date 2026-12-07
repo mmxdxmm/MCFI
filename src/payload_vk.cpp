@@ -52,6 +52,13 @@ extern "C" void mcfi_send_event(const char *msg);
 static int g_log_level = 1;
 static int g_backend_vk = 0;   // McfiConfig::Backend（由 payload_init 传入，用于视频小窗守卫）
 
+// 视频/游戏算法分流：面板的「算法」和「视频算法」是两个独立下拉（config.h:33-34），
+// GLES 侧按 is_video 取 cfg.video_interp_mode（payload.cpp:1992），Vulkan 侧必须一致，
+// 否则视频后端下改「视频算法」完全不生效。
+static inline int vk_interp_mode(const McfiConfig &cfg) {
+    return g_backend_vk == McfiConfig::B_VIDEO ? cfg.video_interp_mode : cfg.interp_mode;
+}
+
 #include "shaders/vert_spv.h"
 #include "shaders/mci_spv.h"
 #include "shaders/me0_spv.h"
@@ -566,8 +573,9 @@ static void init_swapchain_resources(SwapchainCtx *cx, VkQueue queue) {
     // 实际算法名（此时 mci_ok 已确定）
     McfiConfig cfg;
     mcfi_get_config(&cfg);
-    const char *algo = (cfg.interp_mode == 0) ? (cx->mci_ok ? "MCI运动补偿" : "普通混合")
-                     : (cfg.interp_mode == 2 ? "运动自适应" : "普通混合");
+    const int imode = vk_interp_mode(cfg);
+    const char *algo = (imode == 0) ? (cx->mci_ok ? "MCI运动补偿" : "普通混合")
+                     : (imode == 2 ? "运动自适应" : "普通混合");
     static bool g_vk_reported = false;
     if (!g_vk_reported) {
         g_vk_reported = true;
@@ -1456,7 +1464,7 @@ static void process_pending_frame(PendingFrame &pf, const McfiConfig &cfg) {
                   VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
 
     // 2. MCI：降采样 + 运动估计（仅当插帧 & 选 MCI 模式 & 能力具备）
-    bool do_mci = do_insert && cfg.interp_mode == 0 && cx->mci_ok;
+    bool do_mci = do_insert && vk_interp_mode(cfg) == 0 && cx->mci_ok;
     if (do_mci) {
         // 轻量化：默认半径上限 4（候选 9x9=81）；降档1 收紧到 2（候选 5x5=25）；
         // refine 门槛 80（默认 60 不细化 → pass1 sr=0 近乎免费）
@@ -1691,7 +1699,7 @@ static void process_pending_frame(PendingFrame &pf, const McfiConfig &cfg) {
         VkDescriptorSet set = cx->ds[1 - cur];
         f.CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, cx->pl, 0, 1, &set, 0, nullptr);
         struct { int mode; float strength; float range; float pad0; float dsTexel[2]; float pad1; float pad2; } pcdata;
-        pcdata.mode = (cfg.interp_mode == 0 && !cx->mci_ok) ? 1 : cfg.interp_mode;
+        pcdata.mode = (vk_interp_mode(cfg) == 0 && !cx->mci_ok) ? 1 : vk_interp_mode(cfg);
         pcdata.strength = cfg.strength / 100.0f;
         pcdata.range = (float)cfg.me_range();
         if (cx->perf_level >= 1) { if (pcdata.range > 2.0f) pcdata.range = 2.0f; }
